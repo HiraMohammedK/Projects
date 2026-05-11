@@ -1,0 +1,235 @@
+<!DOCTYPE html>
+<html lang="en">
+
+<head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>PetPal — Adopt Your Virtual Companion</title>
+    <meta name="description"
+        content="Adopt a virtual pet, feed it, play with it, and watch its mood change in real time." />
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+        href="https://fonts.googleapis.com/css2?family=Nunito:wght@400;600;700;800;900&family=Fredoka+One&display=swap"
+        rel="stylesheet" />
+    <link rel="stylesheet" href="style.css" />
+</head>
+
+<body>
+
+    <!-- ══════════════════════════════════════════ -->
+    <!--              ADOPTION SCREEN              -->
+    <!-- ══════════════════════════════════════════ -->
+    <div id="adoption-screen" class="screen active">
+        <div class="stars-bg"></div>
+        <div class="adoption-container">
+            <div class="logo-area">
+                <span class="logo-icon">🐾</span>
+                <h1 class="logo-text">PetPal</h1>
+                <p class="logo-sub">Your digital companion awaits</p>
+            </div>
+
+            <div class="pet-selection">
+                <h2 class="section-title">Choose Your Pet</h2>
+                <div class="pet-cards" id="pet-cards">
+                    <div class="pet-card" data-pet="cat">
+                        <div class="pet-card-emoji">🐱</div>
+                        <div class="pet-card-name">Whiskers</div>
+                        <div class="pet-card-type">Cat</div>
+                        <div class="pet-card-traits"><span class="trait">Playful</span><span
+                                class="trait">Curious</span></div>
+                    </div>
+                    <div class="pet-card" data-pet="dog">
+                        <div class="pet-card-emoji">🐶</div>
+                        <div class="pet-card-name">Biscuit</div>
+                        <div class="pet-card-type">Dog</div>
+                        <div class="pet-card-traits"><span class="trait">Loyal</span><span
+                                class="trait">Energetic</span></div>
+                    </div>
+                    <div class="pet-card" data-pet="bunny">
+                        <div class="pet-card-emoji">🐰</div>
+                        <div class="pet-card-name">Fluffy</div>
+                        <div class="pet-card-type">Bunny</div>
+                        <div class="pet-card-traits"><span class="trait">Gentle</span><span class="trait">Shy</span>
+                        </div>
+                    </div>
+                    <div class="pet-card" data-pet="dragon">
+                        <div class="pet-card-emoji">🐲</div>
+                        <div class="pet-card-name">Ember</div>
+                        <div class="pet-card-type">Dragon</div>
+                        <div class="pet-card-traits"><span class="trait">Fierce</span><span class="trait">Rare</span>
+                        </div>
+                    </div>
+                </div>
+            </div>
+
+            <div class="name-section">
+                <h2 class="section-title">Name Your Pet</h2>
+                <div class="name-input-wrap">
+                    <input type="text" id="pet-name-input" class="name-input" placeholder="Enter a cute name..."
+                        maxlength="20" />
+                </div>
+            </div>
+
+            <button class="adopt-btn" id="adopt-btn" disabled>
+                <span class="adopt-btn-icon">💝</span> Adopt Me!
+            </button>
+        </div>
+    </div>
+
+    <!-- ══════════════════════════════════════════ -->
+    <!--               MAIN PET SCREEN             -->
+    <!-- ══════════════════════════════════════════ -->
+    <div id="pet-screen" class="screen">
+        <div class="pet-bg-gradient"></div>
+
+        <!-- Header -->
+        <header class="pet-header">
+            <div class="header-left">
+                <span class="header-logo">🐾 PetPal</span>
+            </div>
+            <div class="header-center">
+                <!-- XP Bar -->
+                <div class="xp-bar-wrap" id="xp-bar-wrap" title="Experience Points">
+                    <div class="xp-label">
+                        <span id="level-display">Lv.1</span>
+                        <span id="xp-display">0 / 100 XP</span>
+                    </div>
+                    <div class="xp-track">
+                        <div class="xp-fill" id="xp-fill"></div>
+                    </div>
+                </div>
+            </div>
+            <div class="header-right">
+                <div class="day-counter"><span>📅</span><span id="day-count">Day 1</span></div>
+                <button class="abandon-btn" id="abandon-btn">🔄 New Pet</button>
+            </div>
+        </header>
+
+        <!-- Stats Bar -->
+        <div class="stats-bar">
+            <div class="stat-item" id="stat-hunger">
+                <div class="stat-label"><span>🍖</span><span>Hunger</span></div>
+                <div class="stat-bar-wrap">
+                    <div class="stat-bar-fill hunger-fill" id="hunger-fill"></div>
+                </div>
+                <span class="stat-value" id="hunger-val">80</span>
+            </div>
+            <div class="stat-item" id="stat-happiness">
+                <div class="stat-label"><span>😊</span><span>Happiness</span></div>
+                <div class="stat-bar-wrap">
+                    <div class="stat-bar-fill happiness-fill" id="happiness-fill"></div>
+                </div>
+                <span class="stat-value" id="happiness-val">80</span>
+            </div>
+            <div class="stat-item" id="stat-energy">
+                <div class="stat-label"><span>⚡</span><span>Energy</span></div>
+                <div class="stat-bar-wrap">
+                    <div class="stat-bar-fill energy-fill" id="energy-fill"></div>
+                </div>
+                <span class="stat-value" id="energy-val">80</span>
+            </div>
+            <div class="stat-item" id="stat-health">
+                <div class="stat-label"><span>❤️</span><span>Health</span></div>
+                <div class="stat-bar-wrap">
+                    <div class="stat-bar-fill health-fill" id="health-fill"></div>
+                </div>
+                <span class="stat-value" id="health-val">100</span>
+            </div>
+        </div>
+
+        <!-- Recommendation Banner -->
+        <div class="recommendation-bar" id="recommendation-bar">
+            <span class="rec-icon" id="rec-icon">💡</span>
+            <span class="rec-text" id="rec-text">Your pet is doing great!</span>
+            <button class="rec-action-btn" id="rec-action-btn" onclick="doRecommendedAction()">Do it!</button>
+        </div>
+
+        <!-- Pet Stage -->
+        <div class="pet-stage">
+            <div class="pet-environment" id="pet-environment">
+                <div class="env-decoration cloud cloud-1">☁️</div>
+                <div class="env-decoration cloud cloud-2">☁️</div>
+                <div class="env-decoration tree tree-1">🌳</div>
+                <div class="env-decoration tree tree-2">🌲</div>
+                <div class="env-decoration flower flower-1">🌸</div>
+                <div class="env-decoration flower flower-2">🌼</div>
+                <div class="env-decoration sun-moon" id="sun-moon">☀️</div>
+
+                <!-- Emotion overlay (tears, music notes, hearts, zzz) -->
+                <div class="emotion-overlay" id="emotion-overlay"></div>
+
+                <!-- Pet -->
+                <div class="pet-wrapper" id="pet-wrapper">
+                    <div class="pet-shadow"></div>
+                    <div class="pet-bubble" id="pet-bubble"></div>
+                    <div class="pet-emoji-wrap" id="pet-emoji-wrap">
+                        <div class="pet-emoji" id="pet-emoji">🐱</div>
+                    </div>
+                    <div class="pet-name-tag" id="pet-name-tag">Whiskers</div>
+                </div>
+
+                <div class="ground">
+                    <div class="grass-strip"></div>
+                </div>
+            </div>
+
+            <!-- Mood Badge -->
+            <div class="mood-badge" id="mood-badge">
+                <span class="mood-icon" id="mood-icon">😊</span>
+                <span class="mood-text" id="mood-text">Happy</span>
+            </div>
+        </div>
+
+        <!-- Action Buttons -->
+        <div class="action-panel">
+            <div class="action-grid">
+                <button class="action-btn feed-btn" id="btn-feed" onclick="petAction('feed')">
+                    <span class="action-icon">🍖</span><span class="action-label">Feed</span><span
+                        class="action-desc">+Hunger</span>
+                </button>
+                <button class="action-btn play-btn" id="btn-play" onclick="petAction('play')">
+                    <span class="action-icon">🎾</span><span class="action-label">Play</span><span
+                        class="action-desc">+Happy</span>
+                </button>
+                <button class="action-btn sleep-btn" id="btn-sleep" onclick="petAction('sleep')">
+                    <span class="action-icon">😴</span><span class="action-label">Sleep</span><span
+                        class="action-desc">+Energy</span>
+                </button>
+                <button class="action-btn bath-btn" id="btn-bath" onclick="petAction('bath')">
+                    <span class="action-icon">🛁</span><span class="action-label">Bath</span><span
+                        class="action-desc">+Health</span>
+                </button>
+                <button class="action-btn treat-btn" id="btn-treat" onclick="petAction('treat')">
+                    <span class="action-icon">🍬</span><span class="action-label">Treat</span><span
+                        class="action-desc">+All</span>
+                </button>
+                <button class="action-btn cuddle-btn" id="btn-cuddle" onclick="petAction('cuddle')">
+                    <span class="action-icon">🤗</span><span class="action-label">Cuddle</span><span
+                        class="action-desc">+Happy</span>
+                </button>
+            </div>
+        </div>
+
+        <!-- Message Toast -->
+        <div class="message-toast" id="message-toast"></div>
+
+        <!-- Level-Up Modal -->
+        <div class="levelup-modal" id="levelup-modal">
+            <div class="levelup-content">
+                <div class="levelup-stars">⭐⭐⭐</div>
+                <div class="levelup-title">LEVEL UP!</div>
+                <div class="levelup-level" id="levelup-level">Level 2</div>
+                <div class="levelup-reward" id="levelup-reward">New ability unlocked!</div>
+                <button class="levelup-close" onclick="closeLevelUp()">Awesome! 🎉</button>
+            </div>
+        </div>
+    </div>
+
+    <!-- Floating particles -->
+    <div id="particles-container"></div>
+
+    <script src="pet.js"></script>
+</body>
+
+</html>
