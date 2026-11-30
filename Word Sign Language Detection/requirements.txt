@@ -1,8 +1,6 @@
 fastapi
 uvicorn
-tensorflow-cpu==2.20.0
+tensorflow-cpu==2.22.0
 numpy<2.2
 opencv-python-headless
 python-multipart
-ai-edge-litert
-
