@@ -193,8 +193,7 @@ async def predict(file: UploadFile = File(...)):
 
         print("Running model inference...")
 
-        # Direct inference instead of model.predict().
-        predictions = model(video, training=False)
+        predictions = model([video], training=False)
 
         if isinstance(predictions, (list, tuple)):
             predictions = predictions[0]
