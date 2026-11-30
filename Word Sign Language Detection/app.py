@@ -1,8 +1,14 @@
 
 import os
 import json
+import gc
 import tempfile
 import urllib.request
+
+# Limit CPU thread usage before importing TensorFlow.
+os.environ["TF_NUM_INTRAOP_THREADS"] = "1"
+os.environ["TF_NUM_INTEROP_THREADS"] = "1"
+os.environ["OMP_NUM_THREADS"] = "1"
 
 import cv2
 import numpy as np
@@ -10,6 +16,8 @@ import tensorflow as tf
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
+
+cv2.setNumThreads(0)
 
 app = FastAPI(title="Sign Language Detection API")
 
@@ -29,14 +37,13 @@ MODEL_URL = (
 
 MODEL_PATH = "sign_language_video_model.h5"
 
-# Download model if it is not already available.
+# Download model if not already available.
 if not os.path.exists(MODEL_PATH):
     print("Downloading model from GitHub...")
-
     urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
-
     print("Model download completed!")
 
+# Load labels.
 print("Loading label map...")
 
 with open("label_map.json", "r", encoding="utf-8") as f:
@@ -54,6 +61,7 @@ else:
 
 print("Classes loaded:", len(labels))
 
+# Load model only once.
 print("Loading TensorFlow model...")
 
 model = tf.keras.models.load_model(
@@ -66,6 +74,7 @@ print("Input shape:", model.input_shape)
 
 
 def preprocess_video(video_path):
+
     cap = cv2.VideoCapture(video_path)
 
     if not cap.isOpened():
@@ -78,38 +87,61 @@ def preprocess_video(video_path):
         raise ValueError("Video contains no readable frames.")
 
     indices = np.linspace(
-        0, total_frames - 1, 60, dtype=int
+        0, total_frames - 1, 60, dtype=np.int32
     )
 
-    frames = []
+    # Allocate the final array only once.
+    frames = np.empty(
+        (60, 224, 224, 3),
+        dtype=np.float32
+    )
 
-    for index in indices:
-        cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
-        success, frame = cap.read()
+    last_frame = None
+    first_valid_index = None
 
-        if not success:
-            continue
+    try:
+        for i, index in enumerate(indices):
 
-        frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        frame = cv2.resize(frame, (224, 224))
-        frame = frame.astype(np.float32) / 255.0
+            cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
+            success, frame = cap.read()
 
-        frames.append(frame)
+            if success:
+                frame = cv2.cvtColor(
+                    frame, cv2.COLOR_BGR2RGB
+                )
 
-    cap.release()
+                frame = cv2.resize(frame, (224, 224))
 
-    if not frames:
+                last_frame = frame
+
+                if first_valid_index is None:
+                    first_valid_index = i
+
+            elif last_frame is None:
+                continue
+
+            # Convert directly into the preallocated array.
+            np.multiply(
+                last_frame,
+                np.float32(1.0 / 255.0),
+                out=frames[i],
+                casting="unsafe"
+            )
+
+    finally:
+        cap.release()
+
+    if first_valid_index is None:
         raise ValueError("No readable frames found.")
 
-    while len(frames) < 60:
-        frames.append(frames[-1].copy())
+    # Fill any missing initial frames.
+    if first_valid_index > 0:
+        frames[:first_valid_index] = frames[first_valid_index]
 
-    frames = frames[:60]
+    del last_frame
 
-    return np.expand_dims(
-        np.array(frames, dtype=np.float32),
-        axis=0
-    )
+    # Add batch dimension without copying the frame data.
+    return frames[np.newaxis, ...]
 
 
 @app.get("/")
@@ -130,15 +162,21 @@ def health():
 
 @app.post("/predict")
 async def predict(file: UploadFile = File(...)):
+
     temp_path = None
+    video = None
+    predictions = None
 
     try:
-        suffix = os.path.splitext(file.filename or "")[1] or ".mp4"
+        suffix = os.path.splitext(
+            file.filename or ""
+        )[1] or ".mp4"
 
         with tempfile.NamedTemporaryFile(
             delete=False,
             suffix=suffix
         ) as temp:
+
             temp_path = temp.name
 
             while True:
@@ -149,9 +187,14 @@ async def predict(file: UploadFile = File(...)):
 
                 temp.write(chunk)
 
+        print("Preprocessing video...")
+
         video = preprocess_video(temp_path)
 
-        predictions = model.predict(video, verbose=0)
+        print("Running model inference...")
+
+        # Direct inference instead of model.predict().
+        predictions = model(video, training=False)
 
         if isinstance(predictions, (list, tuple)):
             predictions = predictions[0]
@@ -160,7 +203,7 @@ async def predict(file: UploadFile = File(...)):
 
         index = int(np.argmax(scores))
 
-        return {
+        result = {
             "success": True,
             "predicted_class": index,
             "predicted_label": labels.get(
@@ -169,11 +212,21 @@ async def predict(file: UploadFile = File(...)):
             "confidence": float(scores[index])
         }
 
+        return result
+
     except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+        print("Prediction error:", str(e))
+        raise HTTPException(
+            status_code=500,
+            detail=str(e)
+        )
 
     finally:
         await file.close()
 
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
+
+        del video
+        del predictions
+        gc.collect()
