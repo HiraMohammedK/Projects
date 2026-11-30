@@ -5,19 +5,14 @@ import gc
 import tempfile
 import urllib.request
 
-# Limit CPU thread usage before importing TensorFlow.
-os.environ["TF_NUM_INTRAOP_THREADS"] = "1"
-os.environ["TF_NUM_INTEROP_THREADS"] = "1"
-os.environ["OMP_NUM_THREADS"] = "1"
-
 import cv2
 import numpy as np
-import tensorflow as tf
 
 from fastapi import FastAPI, UploadFile, File, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 
-cv2.setNumThreads(0)
+from ai_edge_litert.interpreter import Interpreter
+
 
 app = FastAPI(title="Sign Language Detection API")
 
@@ -32,16 +27,23 @@ MODEL_URL = (
     "https://raw.githubusercontent.com/"
     "HiraMohammedK/Projects/main/"
     "Word%20Sign%20Language%20Detection/"
-    "sign_language_video_model.h5"
+    "sign_language_video_model.tflite"
 )
 
-MODEL_PATH = "sign_language_video_model.h5"
+MODEL_PATH = "sign_language_video_model.tflite"
 
-# Download model if not already available.
+
+# Download TFLite model if missing.
 if not os.path.exists(MODEL_PATH):
-    print("Downloading model from GitHub...")
-    urllib.request.urlretrieve(MODEL_URL, MODEL_PATH)
+    print("Downloading TFLite model...")
+
+    urllib.request.urlretrieve(
+        MODEL_URL,
+        MODEL_PATH
+    )
+
     print("Model download completed!")
+
 
 # Load labels.
 print("Loading label map...")
@@ -50,27 +52,43 @@ with open("label_map.json", "r", encoding="utf-8") as f:
     label_data = json.load(f)
 
 if isinstance(label_data, list):
-    labels = {i: str(v) for i, v in enumerate(label_data)}
+    labels = {
+        i: str(v) for i, v in enumerate(label_data)
+    }
+
 elif isinstance(label_data, dict):
     if all(str(k).isdigit() for k in label_data):
-        labels = {int(k): str(v) for k, v in label_data.items()}
+        labels = {
+            int(k): str(v)
+            for k, v in label_data.items()
+        }
     else:
-        labels = {int(v): str(k) for k, v in label_data.items()}
+        labels = {
+            int(v): str(k)
+            for k, v in label_data.items()
+        }
+
 else:
     raise ValueError("Unsupported label map format")
 
 print("Classes loaded:", len(labels))
 
-# Load model only once.
-print("Loading TensorFlow model...")
 
-model = tf.keras.models.load_model(
-    MODEL_PATH,
-    compile=False
+# Load TensorFlow Lite model.
+print("Loading TensorFlow Lite model...")
+
+interpreter = Interpreter(
+    model_path=MODEL_PATH,
+    num_threads=1
 )
 
-print("Model loaded successfully!")
-print("Input shape:", model.input_shape)
+interpreter.allocate_tensors()
+
+input_details = interpreter.get_input_details()
+output_details = interpreter.get_output_details()
+
+print("TFLite model loaded!")
+print("Input details:", input_details)
 
 
 def preprocess_video(video_path):
@@ -80,7 +98,9 @@ def preprocess_video(video_path):
     if not cap.isOpened():
         raise ValueError("Could not open video.")
 
-    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    total_frames = int(
+        cap.get(cv2.CAP_PROP_FRAME_COUNT)
+    )
 
     if total_frames <= 0:
         cap.release()
@@ -90,9 +110,8 @@ def preprocess_video(video_path):
         0, total_frames - 1, 60, dtype=np.int32
     )
 
-    # Allocate the final array only once.
     frames = np.empty(
-        (60, 224, 224, 3),
+        (1, 60, 224, 224, 3),
         dtype=np.float32
     )
 
@@ -103,14 +122,20 @@ def preprocess_video(video_path):
         for i, index in enumerate(indices):
 
             cap.set(cv2.CAP_PROP_POS_FRAMES, int(index))
+
             success, frame = cap.read()
 
             if success:
+
                 frame = cv2.cvtColor(
-                    frame, cv2.COLOR_BGR2RGB
+                    frame,
+                    cv2.COLOR_BGR2RGB
                 )
 
-                frame = cv2.resize(frame, (224, 224))
+                frame = cv2.resize(
+                    frame,
+                    (224, 224)
+                )
 
                 last_frame = frame
 
@@ -120,11 +145,10 @@ def preprocess_video(video_path):
             elif last_frame is None:
                 continue
 
-            # Convert directly into the preallocated array.
             np.multiply(
                 last_frame,
                 np.float32(1.0 / 255.0),
-                out=frames[i],
+                out=frames[0, i],
                 casting="unsafe"
             )
 
@@ -134,18 +158,19 @@ def preprocess_video(video_path):
     if first_valid_index is None:
         raise ValueError("No readable frames found.")
 
-    # Fill any missing initial frames.
     if first_valid_index > 0:
-        frames[:first_valid_index] = frames[first_valid_index]
+        frames[0, :first_valid_index] = frames[
+            0, first_valid_index
+        ]
 
     del last_frame
 
-    # Add batch dimension without copying the frame data.
-    return frames[np.newaxis, ...]
+    return frames
 
 
 @app.get("/")
 def home():
+
     return {
         "message": "Sign Language Detection API is running"
     }
@@ -153,10 +178,12 @@ def home():
 
 @app.get("/health")
 def health():
+
     return {
         "status": "healthy",
-        "model_loaded": model is not None,
-        "classes": len(labels)
+        "model_loaded": interpreter is not None,
+        "classes": len(labels),
+        "model_format": "TensorFlow Lite"
     }
 
 
@@ -165,9 +192,11 @@ async def predict(file: UploadFile = File(...)):
 
     temp_path = None
     video = None
-    predictions = None
+    input_data = None
+    output_data = None
 
     try:
+
         suffix = os.path.splitext(
             file.filename or ""
         )[1] or ".mp4"
@@ -180,6 +209,7 @@ async def predict(file: UploadFile = File(...)):
             temp_path = temp.name
 
             while True:
+
                 chunk = await file.read(1024 * 1024)
 
                 if not chunk:
@@ -191,14 +221,29 @@ async def predict(file: UploadFile = File(...)):
 
         video = preprocess_video(temp_path)
 
-        print("Running model inference...")
+        # Match the model's required input type.
+        input_index = input_details[0]["index"]
+        input_dtype = input_details[0]["dtype"]
 
-        predictions = model([video], training=False)
+        input_data = video.astype(
+            input_dtype,
+            copy=False
+        )
 
-        if isinstance(predictions, (list, tuple)):
-            predictions = predictions[0]
+        print("Running TFLite inference...")
 
-        scores = np.asarray(predictions).reshape(-1)
+        interpreter.set_tensor(
+            input_index,
+            input_data
+        )
+
+        interpreter.invoke()
+
+        output_data = interpreter.get_tensor(
+            output_details[0]["index"]
+        )
+
+        scores = np.asarray(output_data).reshape(-1)
 
         index = int(np.argmax(scores))
 
@@ -206,7 +251,8 @@ async def predict(file: UploadFile = File(...)):
             "success": True,
             "predicted_class": index,
             "predicted_label": labels.get(
-                index, f"Class {index}"
+                index,
+                f"Class {index}"
             ),
             "confidence": float(scores[index])
         }
@@ -214,18 +260,23 @@ async def predict(file: UploadFile = File(...)):
         return result
 
     except Exception as e:
+
         print("Prediction error:", str(e))
+
         raise HTTPException(
             status_code=500,
             detail=str(e)
         )
 
     finally:
+
         await file.close()
 
         if temp_path and os.path.exists(temp_path):
             os.remove(temp_path)
 
         del video
-        del predictions
+        del input_data
+        del output_data
+
         gc.collect()
