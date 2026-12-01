@@ -13,18 +13,72 @@ os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
 os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
+# ---------------------------------------------------------------------
 # Render's native runtime has no libGLESv2 / libEGL, which MediaPipe's native
-# library needs. The Render BUILD COMMAND unpacks them into ./libs/root; preload
-# them from there before MediaPipe is imported. Harmless if the folder is missing.
+# library needs and we cannot apt-get. So on first start we download the three
+# small Debian packages ourselves, unpack them next to this file, and preload
+# them before MediaPipe is used. Nothing to configure on Render.
+# ---------------------------------------------------------------------
 import ctypes
+import io
+import tarfile
 
-_GL_DIR = Path(__file__).resolve().parent / "libs" / "root" / "usr" / "lib" / "x86_64-linux-gnu"
-if _GL_DIR.is_dir():
-    for _name in ("libGLdispatch.so.0", "libGLESv2.so.2", "libEGL.so.1"):
-        try:
-            ctypes.CDLL(str(_GL_DIR / _name), mode=ctypes.RTLD_GLOBAL)
-        except OSError as _err:
-            print("Could not preload", _name, "-", _err)
+_GL_ROOT = Path(__file__).resolve().parent / "libs" / "root"
+_GL_DIR = _GL_ROOT / "usr" / "lib" / "x86_64-linux-gnu"
+_GL_VERSION = "1.6.0-1"  # libglvnd in Debian 12 "bookworm" (Render's OS)
+_GL_PACKAGES = ("libglvnd0", "libgles2", "libegl1")
+_GL_MIRRORS = ("https://deb.debian.org/debian", "https://ftp.debian.org/debian")
+
+
+def _extract_deb(data: bytes, dest: Path) -> None:
+    """Unpack a .deb (an 'ar' archive holding data.tar.*) without dpkg/root."""
+    if data[:8] != b"!<arch>\n":
+        raise ValueError("not a .deb file")
+    pos = 8
+    while pos + 60 <= len(data):
+        header = data[pos:pos + 60]
+        name = header[:16].decode("ascii", "replace").strip()
+        size = int(header[48:58].decode("ascii").strip())
+        pos += 60
+        member = data[pos:pos + size]
+        pos += size + (size % 2)
+        if name.startswith("data.tar"):
+            with tarfile.open(fileobj=io.BytesIO(member), mode="r:*") as tar:
+                try:
+                    tar.extractall(dest, filter="data")
+                except TypeError:  # Python without extraction filters
+                    tar.extractall(dest)
+            return
+    raise ValueError("no data.tar member found in .deb")
+
+
+def ensure_gl_libs() -> None:
+    if not (_GL_DIR / "libGLESv2.so.2").exists():
+        _GL_ROOT.mkdir(parents=True, exist_ok=True)
+        for pkg in _GL_PACKAGES:
+            filename = f"{pkg}_{_GL_VERSION}_amd64.deb"
+            for mirror in _GL_MIRRORS:
+                url = f"{mirror}/pool/main/libg/libglvnd/{filename}"
+                try:
+                    print("Downloading", filename, "...", flush=True)
+                    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+                    with urllib.request.urlopen(req, timeout=120) as resp:
+                        _extract_deb(resp.read(), _GL_ROOT)
+                    break
+                except Exception as err:
+                    print("  failed:", url, "-", repr(err), flush=True)
+    if _GL_DIR.is_dir():
+        for name in ("libGLdispatch.so.0", "libGLESv2.so.2", "libEGL.so.1"):
+            try:
+                ctypes.CDLL(str(_GL_DIR / name), mode=ctypes.RTLD_GLOBAL)
+            except OSError as err:
+                print("Could not preload", name, "-", err, flush=True)
+
+
+try:
+    ensure_gl_libs()
+except Exception as _err:  # never block startup; MediaPipe will report if still missing
+    print("GL library setup skipped:", repr(_err), flush=True)
 
 import cv2
 import numpy as np
