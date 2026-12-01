@@ -13,6 +13,19 @@ os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
 os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
 os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
+# Render's native runtime has no libGLESv2 / libEGL, which MediaPipe's native
+# library needs. The Render BUILD COMMAND unpacks them into ./libs/root; preload
+# them from there before MediaPipe is imported. Harmless if the folder is missing.
+import ctypes
+
+_GL_DIR = Path(__file__).resolve().parent / "libs" / "root" / "usr" / "lib" / "x86_64-linux-gnu"
+if _GL_DIR.is_dir():
+    for _name in ("libGLdispatch.so.0", "libGLESv2.so.2", "libEGL.so.1"):
+        try:
+            ctypes.CDLL(str(_GL_DIR / _name), mode=ctypes.RTLD_GLOBAL)
+        except OSError as _err:
+            print("Could not preload", _name, "-", _err)
+
 import cv2
 import numpy as np
 import tensorflow as tf
@@ -30,7 +43,7 @@ BASE_DIR = Path(__file__).resolve().parent
 
 # Use sign_model.keras (default) or sign_model.tflite - chosen by file extension.
 MODEL_PATH = Path(os.getenv("MODEL_PATH", str(BASE_DIR / "sign_model.keras")))
-LABEL_MAP_PATH = Path(os.getenv("LABEL_MAP_PATH", str(BASE_DIR / "label_map_final.json")))
+LABEL_MAP_PATH = Path(os.getenv("LABEL_MAP_PATH", str(BASE_DIR / "label_map.json")))
 
 # Upload sign_model.keras and label_map.json (from the SAME Kaggle run) to this
 # GitHub folder, or set MODEL_URL / LABEL_MAP_URL on Render.
