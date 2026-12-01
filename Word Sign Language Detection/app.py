@@ -97,7 +97,7 @@ BASE_DIR = Path(__file__).resolve().parent
 
 # Use sign_model.keras (default) or sign_model.tflite - chosen by file extension.
 MODEL_PATH = Path(os.getenv("MODEL_PATH", str(BASE_DIR / "sign_model.keras")))
-LABEL_MAP_PATH = Path(os.getenv("LABEL_MAP_PATH", str(BASE_DIR / "label_map.json")))
+LABEL_MAP_PATH = Path(os.getenv("LABEL_MAP_PATH", str(BASE_DIR / "label_map_final.json")))
 
 # Upload sign_model.keras and label_map.json (from the SAME Kaggle run) to this
 # GitHub folder, or set MODEL_URL / LABEL_MAP_URL on Render.
