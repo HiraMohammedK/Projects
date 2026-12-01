@@ -4,62 +4,71 @@ import os
 import tempfile
 import threading
 import urllib.request
+from contextlib import asynccontextmanager
 from pathlib import Path
+
+# Keep CPU/RAM use small on tiny hosting instances.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
+os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
+os.environ.setdefault("TF_CPP_MIN_LOG_LEVEL", "2")
 
 import cv2
 import numpy as np
 import tensorflow as tf
+import mediapipe as mp
 from fastapi import FastAPI, File, HTTPException, UploadFile
+from starlette.concurrency import run_in_threadpool
+
+cv2.setNumThreads(1)
 
 # ---------------------------------------------------------------------
-# Configuration
+# Configuration  (T and feature layout must match the Kaggle notebook)
 # ---------------------------------------------------------------------
 
 BASE_DIR = Path(__file__).resolve().parent
 
-MODEL_PATH = Path(
-    os.getenv("MODEL_PATH", str(BASE_DIR / "sign_language_video_model_112.tflite"))
-)
-LABEL_MAP_PATH = Path(
-    os.getenv("LABEL_MAP_PATH", str(BASE_DIR / "label_map_112.json"))
-)
+# Use sign_model.keras (default) or sign_model.tflite - chosen by file extension.
+MODEL_PATH = Path(os.getenv("MODEL_PATH", str(BASE_DIR / "sign_model.keras")))
+LABEL_MAP_PATH = Path(os.getenv("LABEL_MAP_PATH", str(BASE_DIR / "label_map.json")))
 
-# These URLs point to the NEW 112x112 model and its matching label map.
-# Upload both files to this folder in your GitHub repository first.
-MODEL_URL = os.getenv(
-    "MODEL_URL",
-    "https://raw.githubusercontent.com/HiraMohammedK/Projects/main/"
-    "Word%20Sign%20Language%20Detection/sign_language_video_model_112.tflite",
-)
-LABEL_MAP_URL = os.getenv(
-    "LABEL_MAP_URL",
-    "https://raw.githubusercontent.com/HiraMohammedK/Projects/main/"
-    "Word%20Sign%20Language%20Detection/label_map_112.json",
-)
+# Upload sign_model.keras and label_map.json (from the SAME Kaggle run) to this
+# GitHub folder, or set MODEL_URL / LABEL_MAP_URL on Render.
+_REPO = ("https://raw.githubusercontent.com/HiraMohammedK/Projects/main/"
+         "Word%20Sign%20Language%20Detection/")
+MODEL_URL = os.getenv("MODEL_URL", _REPO + MODEL_PATH.name)
+LABEL_MAP_URL = os.getenv("LABEL_MAP_URL", _REPO + LABEL_MAP_PATH.name)
 
-SEQUENCE_LENGTH = 60
-FRAME_WIDTH = 112
-FRAME_HEIGHT = 112
-NUM_CHANNELS = 3
+# Only used when the installed MediaPipe has no legacy `mp.solutions.holistic`.
+HAND_URL = ("https://storage.googleapis.com/mediapipe-models/hand_landmarker/"
+            "hand_landmarker/float16/latest/hand_landmarker.task")
+POSE_URL = ("https://storage.googleapis.com/mediapipe-models/pose_landmarker/"
+            "pose_landmarker_lite/float16/latest/pose_landmarker_lite.task")
+HAND_PATH = BASE_DIR / "hand_landmarker.task"
+POSE_PATH = BASE_DIR / "pose_landmarker_lite.task"
 
-# Limit CPU thread use on small hosting instances.
-os.environ.setdefault("OMP_NUM_THREADS", "1")
-os.environ.setdefault("TF_NUM_INTRAOP_THREADS", "1")
-os.environ.setdefault("TF_NUM_INTEROP_THREADS", "1")
+T = 30                 # frames per video fed to the model
+FEAT_DIM = 176         # 21*3 + 21*3 + 25*2
+IN_DIM = FEAT_DIM * 2  # landmarks + frame-to-frame motion
+MAX_UPLOAD_MB = int(os.getenv("MAX_UPLOAD_MB", "50"))
 
-cv2.setNumThreads(0)
+HAS_LEGACY = hasattr(mp, "solutions") and hasattr(mp.solutions, "holistic")
 
-app = FastAPI(title="Sign Language Detection API")
+# ---------------------------------------------------------------------
+# Globals
+# ---------------------------------------------------------------------
 
-interpreter = None
+model = None            # Keras model, or
+interpreter = None      # TFLite interpreter
 input_details = None
 output_details = None
 index_to_label = {}
-prediction_lock = threading.Lock()
+detector = None
+prediction_lock = threading.Lock()   # MediaPipe + model are not thread-safe
 
 
 # ---------------------------------------------------------------------
-# Download and load model files
+# Download helpers / label map
 # ---------------------------------------------------------------------
 
 def download_if_missing(path: Path, url: str) -> None:
@@ -68,247 +77,354 @@ def download_if_missing(path: Path, url: str) -> None:
         return
 
     path.parent.mkdir(parents=True, exist_ok=True)
-    temporary_path = path.with_suffix(path.suffix + ".download")
-
+    tmp = path.with_suffix(path.suffix + ".download")
     print(f"Downloading {path.name}...")
     try:
-        request = urllib.request.Request(
-            url,
-            headers={"User-Agent": "Mozilla/5.0"},
-        )
-        with urllib.request.urlopen(request, timeout=180) as response:
-            with open(temporary_path, "wb") as output_file:
-                while True:
-                    chunk = response.read(1024 * 1024)
-                    if not chunk:
-                        break
-                    output_file.write(chunk)
-
-        if not temporary_path.exists() or temporary_path.stat().st_size == 0:
+        req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+        with urllib.request.urlopen(req, timeout=180) as resp, open(tmp, "wb") as out:
+            while True:
+                chunk = resp.read(1024 * 1024)
+                if not chunk:
+                    break
+                out.write(chunk)
+        if not tmp.exists() or tmp.stat().st_size == 0:
             raise RuntimeError(f"Downloaded file is empty: {path.name}")
-
-        temporary_path.replace(path)
+        tmp.replace(path)
         print(f"Downloaded {path.name} ({path.stat().st_size / (1024 * 1024):.2f} MB)")
     except Exception:
-        if temporary_path.exists():
-            temporary_path.unlink()
+        if tmp.exists():
+            tmp.unlink()
         raise
 
 
 def load_label_map(path: Path) -> dict:
-    with open(path, "r", encoding="utf-8") as file:
-        raw_map = json.load(file)
+    with open(path, "r", encoding="utf-8") as f:
+        raw = json.load(f)
 
-    # The notebook saves {class_name: class_index}.
-    if isinstance(raw_map, dict):
-        mapping = {
-            int(class_index): str(class_name)
-            for class_name, class_index in raw_map.items()
-        }
-    # Also accept a list ordered by class index.
-    elif isinstance(raw_map, list):
-        mapping = {index: str(name) for index, name in enumerate(raw_map)}
+    if isinstance(raw, dict):
+        # notebook format {class_name: class_index}; also accept {"0": "name"}
+        mapping = {}
+        for k, v in raw.items():
+            if isinstance(v, int):
+                mapping[int(v)] = str(k)
+            elif str(k).isdigit():
+                mapping[int(k)] = str(v)
+    elif isinstance(raw, list):
+        mapping = {i: str(n) for i, n in enumerate(raw)}
     else:
-        raise ValueError("label_map_112.json must contain a JSON object or list.")
+        raise ValueError("label_map.json must contain a JSON object or list.")
 
     if not mapping:
         raise ValueError("The label map is empty.")
-
     return mapping
 
 
+# ---------------------------------------------------------------------
+# Landmark extraction (same logic as the notebook)
+# ---------------------------------------------------------------------
+
+def _arr(lms):
+    return np.array([[p.x, p.y, p.z] for p in lms], dtype=np.float32).flatten()
+
+
+class Detector:
+    """detect(rgb) -> (left_hand[63], right_hand[63], pose[25,2] or None)"""
+
+    def __init__(self):
+        self.legacy = HAS_LEGACY
+        if self.legacy:
+            self.h = None
+            self.reset()
+        else:
+            from mediapipe.tasks import python as mpp
+            from mediapipe.tasks.python import vision
+            self.hand = vision.HandLandmarker.create_from_options(
+                vision.HandLandmarkerOptions(
+                    base_options=mpp.BaseOptions(model_asset_path=str(HAND_PATH)),
+                    num_hands=2))
+            self.pose = vision.PoseLandmarker.create_from_options(
+                vision.PoseLandmarkerOptions(
+                    base_options=mpp.BaseOptions(model_asset_path=str(POSE_PATH))))
+
+    def reset(self):
+        # Legacy Holistic keeps tracking state between frames; start every video
+        # fresh so one request can never influence the next.
+        if self.legacy:
+            if self.h is not None:
+                self.h.close()
+            self.h = mp.solutions.holistic.Holistic(
+                static_image_mode=False, model_complexity=0)
+
+    def detect(self, rgb):
+        left = np.zeros(63, np.float32)
+        right = np.zeros(63, np.float32)
+        pose = None
+        if self.legacy:
+            r = self.h.process(rgb)
+            if r.left_hand_landmarks:
+                left = _arr(r.left_hand_landmarks.landmark)
+            if r.right_hand_landmarks:
+                right = _arr(r.right_hand_landmarks.landmark)
+            if r.pose_landmarks:
+                pose = np.array([[p.x, p.y] for p in r.pose_landmarks.landmark[:25]],
+                                dtype=np.float32)
+        else:
+            img = mp.Image(image_format=mp.ImageFormat.SRGB,
+                           data=np.ascontiguousarray(rgb))
+            hr = self.hand.detect(img)
+            for lms, hd in zip(hr.hand_landmarks, hr.handedness):
+                if hd[0].category_name == "Left":
+                    left = _arr(lms)
+                else:
+                    right = _arr(lms)
+            pr = self.pose.detect(img)
+            if pr.pose_landmarks:
+                pose = np.array([[p.x, p.y] for p in pr.pose_landmarks[0][:25]],
+                                dtype=np.float32)
+        return left, right, pose
+
+
+def frame_features(left, right, pose):
+    if pose is not None:
+        center = (pose[11] + pose[12]) / 2.0
+        scale = float(np.linalg.norm(pose[11] - pose[12])) + 1e-6
+        pose_n = ((pose - center) / scale).flatten()
+    else:
+        center = np.zeros(2, dtype=np.float32)
+        scale = 1.0
+        pose_n = np.zeros(50, dtype=np.float32)
+
+    def norm_hand(h):
+        if not np.any(h):
+            return h
+        h = h.reshape(21, 3).copy()
+        h[:, :2] = (h[:, :2] - center) / scale
+        return h.flatten()
+
+    return np.concatenate([norm_hand(left), norm_hand(right), pose_n]).astype(np.float32)
+
+
+def add_motion(x):
+    d = np.diff(x, axis=0, prepend=x[:1])
+    return np.concatenate([x, d], axis=-1)
+
+
+def _count_frames(video_path: str) -> int:
+    cap = cv2.VideoCapture(video_path)
+    n = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    if n < 1:  # some containers (webm, phone recordings) do not report a count
+        n = 0
+        while cap.grab():
+            n += 1
+    cap.release()
+    return n
+
+
+def video_to_features(video_path: str, det: Detector, mirror: bool = False):
+    """Returns (T x 176 features, fraction of sampled frames that show a hand)."""
+    n = _count_frames(video_path)
+    if n < 1:
+        raise ValueError("Could not read any frames from the uploaded video.")
+
+    cap = cv2.VideoCapture(video_path)
+    if not cap.isOpened():
+        raise ValueError("Could not open the uploaded video.")
+
+    wanted = set(np.linspace(0, n - 1, T).astype(int).tolist())
+    feats, hand_flags, i = [], [], 0
+    det.reset()
+    try:
+        while True:
+            if not cap.grab():
+                break
+            if i in wanted:
+                ok, frame = cap.retrieve()
+                if ok:
+                    if mirror:
+                        frame = cv2.flip(frame, 1)
+                    frame = cv2.resize(frame, (256, 256))
+                    left, right, pose = det.detect(cv2.cvtColor(frame, cv2.COLOR_BGR2RGB))
+                    feats.append(frame_features(left, right, pose))
+                    hand_flags.append(bool(np.any(left) or np.any(right)))
+            i += 1
+    finally:
+        cap.release()
+
+    if not feats:
+        raise ValueError("Could not read any frames from the uploaded video.")
+    while len(feats) < T:  # pad short videos with the last frame
+        feats.append(feats[-1])
+        hand_flags.append(hand_flags[-1])
+    return np.stack(feats[:T]), float(np.mean(hand_flags[:T]))
+
+
+# ---------------------------------------------------------------------
+# Model loading / inference
+# ---------------------------------------------------------------------
+
 def load_model() -> None:
-    global interpreter, input_details, output_details, index_to_label
+    global model, interpreter, input_details, output_details, index_to_label, detector
 
     print("Downloading/checking model and label files...")
     download_if_missing(MODEL_PATH, MODEL_URL)
     download_if_missing(LABEL_MAP_PATH, LABEL_MAP_URL)
+    if not HAS_LEGACY:
+        download_if_missing(HAND_PATH, HAND_URL)
+        download_if_missing(POSE_PATH, POSE_URL)
 
-    print("Loading label map...")
     index_to_label = load_label_map(LABEL_MAP_PATH)
     print(f"Classes loaded: {len(index_to_label)}")
 
-    print("Loading TensorFlow Lite model...")
-    # Use TensorFlow's interpreter because this model may contain Select TF
-    # Ops (Flex), due to its 3D pooling layers. The Render requirements should
-    # pin tensorflow-cpu==2.18.1 for this attempted Flex-compatible runtime.
-    interpreter = tf.lite.Interpreter(
-        model_path=str(MODEL_PATH),
-        num_threads=1,
-    )
-    interpreter.allocate_tensors()
+    if MODEL_PATH.suffix.lower() == ".tflite":
+        print("Loading TensorFlow Lite model...")
+        interpreter = tf.lite.Interpreter(model_path=str(MODEL_PATH), num_threads=1)
+        interpreter.allocate_tensors()
+        input_details = interpreter.get_input_details()
+        output_details = interpreter.get_output_details()
+        in_shape = input_details[0]["shape"].tolist()
+        n_out = int(output_details[0]["shape"][-1])
+    else:
+        print("Loading Keras model...")
+        model = tf.keras.models.load_model(str(MODEL_PATH), compile=False)
+        in_shape = [1, *model.input_shape[1:]]
+        n_out = int(model.output_shape[-1])
 
-    input_details = interpreter.get_input_details()
-    output_details = interpreter.get_output_details()
-
-    expected_shape = [1, SEQUENCE_LENGTH, FRAME_HEIGHT, FRAME_WIDTH, NUM_CHANNELS]
-    actual_shape = input_details[0]["shape"].tolist()
-
-    print("Model input shape:", actual_shape)
-    print("Model output shape:", output_details[0]["shape"].tolist())
-    print("Model input dtype:", input_details[0]["dtype"])
-
-    if actual_shape != expected_shape:
+    expected = [1, T, IN_DIM]
+    print("Model input shape:", in_shape, "| classes:", n_out)
+    if in_shape != expected:
         raise ValueError(
-            "The uploaded TFLite model does not match the new API preprocessing. "
-            f"Expected input shape {expected_shape}, got {actual_shape}. "
-            "Make sure Render is using sign_language_video_model_112.tflite."
+            f"Model input shape {in_shape} does not match the landmark pipeline "
+            f"{expected}. Use the model trained by the landmark notebook."
+        )
+    if n_out != len(index_to_label):
+        raise ValueError(
+            f"Model has {n_out} output classes but the label map has "
+            f"{len(index_to_label)}. Upload the label_map.json from the same run."
         )
 
-    output_class_count = int(output_details[0]["shape"][-1])
-    if output_class_count != len(index_to_label):
-        raise ValueError(
-            f"Model has {output_class_count} output classes, but label map has "
-            f"{len(index_to_label)} entries. Upload the matching label_map_112.json."
-        )
+    print("MediaPipe backend:",
+          "legacy Holistic" if HAS_LEGACY else "Tasks API (Hand + Pose)")
+    detector = Detector()
 
+    # warm-up
+    run_model(np.zeros((1, T, IN_DIM), np.float32))
     print("Model loaded successfully.")
 
 
-@app.on_event("startup")
-def startup_event():
-    load_model()
+def run_model(x: np.ndarray) -> np.ndarray:
+    if model is not None:
+        return model(x, training=False).numpy()[0]
 
-
-# ---------------------------------------------------------------------
-# Video preprocessing
-# ---------------------------------------------------------------------
-
-def video_to_model_input(video_path: str) -> np.ndarray:
-    """Match the notebook preprocessing: first 60 frames, RGB, 112x112."""
-    capture = cv2.VideoCapture(video_path)
-
-    if not capture.isOpened():
-        raise ValueError("Could not open the uploaded video.")
-
-    frames = []
-    try:
-        while len(frames) < SEQUENCE_LENGTH:
-            success, frame = capture.read()
-            if not success:
-                break
-
-            frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-            frame = cv2.resize(
-                frame,
-                (FRAME_WIDTH, FRAME_HEIGHT),
-                interpolation=cv2.INTER_AREA,
-            )
-            frames.append(frame)
-    finally:
-        capture.release()
-
-    if len(frames) < SEQUENCE_LENGTH:
-        raise ValueError(
-            f"The video contains only {len(frames)} readable frames. "
-            f"At least {SEQUENCE_LENGTH} frames are required."
-        )
-
-    # Training pipeline converts uint8 frames to float32 and divides by 255.
-    video_array = np.asarray(frames, dtype=np.float32) / 255.0
-    return np.expand_dims(video_array, axis=0)
-
-
-def prepare_input_for_interpreter(video_batch: np.ndarray) -> np.ndarray:
-    """Prepare float input or quantize if the exported model uses integer input."""
     detail = input_details[0]
-    target_dtype = detail["dtype"]
-
-    if np.issubdtype(target_dtype, np.floating):
-        return video_batch.astype(target_dtype, copy=False)
-
-    scale, zero_point = detail["quantization"]
-    if scale <= 0:
-        raise ValueError("Invalid quantization scale for the model input.")
-
-    quantized = np.round(video_batch / scale + zero_point)
-    limits = np.iinfo(target_dtype)
-    return np.clip(quantized, limits.min, limits.max).astype(target_dtype)
-
-
-def dequantize_output(output: np.ndarray) -> np.ndarray:
-    detail = output_details[0]
-    if np.issubdtype(output.dtype, np.integer):
-        scale, zero_point = detail["quantization"]
+    dtype = detail["dtype"]
+    if not np.issubdtype(dtype, np.floating):
+        scale, zero = detail["quantization"]
+        q = np.round(x / scale + zero)
+        info = np.iinfo(dtype)
+        x = np.clip(q, info.min, info.max).astype(dtype)
+    else:
+        x = x.astype(dtype, copy=False)
+    interpreter.set_tensor(detail["index"], x)
+    interpreter.invoke()
+    out = interpreter.get_tensor(output_details[0]["index"])
+    if np.issubdtype(out.dtype, np.integer):
+        scale, zero = output_details[0]["quantization"]
         if scale > 0:
-            return (output.astype(np.float32) - zero_point) * scale
-    return output.astype(np.float32, copy=False)
+            out = (out.astype(np.float32) - zero) * scale
+    return out.astype(np.float32, copy=False)[0]
+
+
+def predict_video_file(video_path: str, mirror: bool) -> dict:
+    with prediction_lock:
+        feats, hand_fraction = video_to_features(video_path, detector, mirror)
+        if hand_fraction == 0.0:
+            raise ValueError(
+                "No hands were detected in the video. Make sure the hands and "
+                "upper body are clearly visible."
+            )
+        probs = run_model(add_motion(feats)[None].astype(np.float32))
+
+    order = probs.argsort()[::-1][:3]
+    top = [
+        {"class": index_to_label.get(int(i), f"class_{int(i)}"),
+         "confidence": round(float(probs[i]), 4)}
+        for i in order
+    ]
+    best = int(order[0])
+    conf = float(probs[best])
+    return {
+        "predicted_class": index_to_label.get(best, f"class_{best}"),
+        "class_index": best,
+        "confidence": conf,
+        "confidence_percent": round(conf * 100, 2),
+        "top3": top,
+        "hands_detected_fraction": round(hand_fraction, 2),
+    }
 
 
 # ---------------------------------------------------------------------
-# API endpoints
+# API
 # ---------------------------------------------------------------------
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    load_model()
+    yield
+
+
+app = FastAPI(title="Sign Language Detection API", lifespan=lifespan)
+
 
 @app.get("/")
 def home():
     return {
         "message": "Sign Language Detection API is running",
-        "input_resolution": "112x112",
-        "frames_per_video": SEQUENCE_LENGTH,
+        "pipeline": "MediaPipe landmarks + BiGRU",
+        "frames_per_video": T,
         "classes": len(index_to_label),
     }
 
 
 @app.get("/health")
 def health():
+    loaded = model is not None or interpreter is not None
     return {
-        "status": "healthy" if interpreter is not None else "starting",
-        "model_loaded": interpreter is not None,
+        "status": "healthy" if loaded else "starting",
+        "model_loaded": loaded,
         "classes": len(index_to_label),
-        "input_shape": (
-            input_details[0]["shape"].tolist() if input_details else None
-        ),
+        "mediapipe_backend": "legacy" if HAS_LEGACY else "tasks",
     }
 
 
 @app.post("/predict")
-async def predict(file: UploadFile = File(...)):
-    if interpreter is None:
+async def predict(file: UploadFile = File(...), mirror: bool = False):
+    """Upload a video. Set ?mirror=true if it was recorded with a front/selfie
+    camera that mirrors the image (training videos were not mirrored)."""
+    if detector is None or (model is None and interpreter is None):
         raise HTTPException(status_code=503, detail="Model is not loaded yet.")
 
     suffix = Path(file.filename or "video.mp4").suffix or ".mp4"
-    temporary_video_path = None
-    video_batch = None
-    prediction = None
-
+    tmp_path = None
     try:
-        # Save the uploaded video to a temporary file.
-        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as temp_file:
-            temporary_video_path = temp_file.name
+        size = 0
+        with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+            tmp_path = tmp.name
             while True:
                 chunk = await file.read(1024 * 1024)
                 if not chunk:
                     break
-                temp_file.write(chunk)
+                size += len(chunk)
+                if size > MAX_UPLOAD_MB * 1024 * 1024:
+                    raise HTTPException(
+                        status_code=413,
+                        detail=f"Video is larger than {MAX_UPLOAD_MB} MB.")
+                tmp.write(chunk)
 
-        if os.path.getsize(temporary_video_path) == 0:
+        if size == 0:
             raise HTTPException(status_code=400, detail="The uploaded file is empty.")
 
-        video_batch = video_to_model_input(temporary_video_path)
-        model_input = prepare_input_for_interpreter(video_batch)
-
-        # Prevent simultaneous predictions from multiplying peak RAM usage.
-        with prediction_lock:
-            interpreter.set_tensor(input_details[0]["index"], model_input)
-            interpreter.invoke()
-            raw_output = interpreter.get_tensor(output_details[0]["index"])
-
-        probabilities = dequantize_output(raw_output)[0]
-        predicted_index = int(np.argmax(probabilities))
-        confidence = float(probabilities[predicted_index])
-        predicted_label = index_to_label.get(
-            predicted_index, f"class_{predicted_index}"
-        )
-
-        prediction = {
-            "predicted_class": predicted_label,
-            "class_index": predicted_index,
-            "confidence": confidence,
-            "confidence_percent": round(confidence * 100, 2),
-        }
-
-        del model_input, raw_output, probabilities
-        return prediction
+        # heavy CPU work off the event loop so /health stays responsive
+        return await run_in_threadpool(predict_video_file, tmp_path, mirror)
 
     except HTTPException:
         raise
@@ -318,15 +434,10 @@ async def predict(file: UploadFile = File(...)):
         print("Prediction error:", repr(error))
         raise HTTPException(
             status_code=500,
-            detail="Video prediction failed. Check the Render logs for details.",
+            detail="Video prediction failed. Check the server logs for details.",
         )
     finally:
         await file.close()
-
-        if temporary_video_path and os.path.exists(temporary_video_path):
-            os.remove(temporary_video_path)
-
-        if video_batch is not None:
-            del video_batch
-
+        if tmp_path and os.path.exists(tmp_path):
+            os.remove(tmp_path)
         gc.collect()
